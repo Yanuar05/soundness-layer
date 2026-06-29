@@ -149,16 +149,16 @@ fn decrypt_secret_key(encrypted: &EncryptedSecretKey, password: &str) -> Result<
         .map_err(|e| anyhow::anyhow!("Decryption failed: {}", e))
 }
 
-fn create_progress_bar(message: &str) -> ProgressBar {
+fn create_progress_bar(message: &str) -> Result<ProgressBar> {
     let pb = ProgressBar::new_spinner();
     pb.set_style(
         ProgressStyle::default_spinner()
             .template("{spinner:.green} {msg}")
-            .unwrap(),
+            .context("Failed to set progress bar template")?,
     );
     pb.set_message(message.to_string());
     pb.enable_steady_tick(Duration::from_millis(120));
-    pb
+    Ok(pb)
 }
 
 fn load_key_store() -> Result<KeyStore> {
@@ -250,14 +250,15 @@ fn list_keys() -> Result<()> {
 }
 
 // Calculate hash of key store contents
-fn calculate_key_store_hash(key_store: &KeyStore) -> String {
-    let serialized = serde_json::to_string(key_store).unwrap_or_default();
-    format!("{:x}", Sha256::digest(serialized.as_bytes()))
+fn calculate_key_store_hash(key_store: &KeyStore) -> Result<String> {
+    let serialized = serde_json::to_string(key_store)
+        .context("Failed to serialize key store for hashing")?;
+    Ok(format!("{:x}", Sha256::digest(serialized.as_bytes())))
 }
 
 fn sign_payload(payload: &[u8], key_name: &str) -> Result<Vec<u8>> {
     let key_store = load_key_store()?;
-    let key_store_hash = calculate_key_store_hash(&key_store);
+    let key_store_hash = calculate_key_store_hash(&key_store)?;
 
     let key_pair = key_store
         .keys
@@ -271,7 +272,9 @@ fn sign_payload(payload: &[u8], key_name: &str) -> Result<Vec<u8>> {
 
     // Create a new scope for the password guard to ensure it's dropped properly
     let password = {
-        let mut password_guard = PASSWORD_CACHE.lock().unwrap();
+        let mut password_guard = PASSWORD_CACHE
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Failed to acquire password cache lock: {}", e))?;
 
         if let Some((stored_password, stored_hash)) = password_guard.as_ref() {
             // Check if key store has changed
@@ -287,9 +290,8 @@ fn sign_payload(payload: &[u8], key_name: &str) -> Result<Vec<u8>> {
                 .map_err(|e| anyhow::anyhow!("Failed to read password: {}", e))?;
 
             // Try to decrypt with the password to verify it's correct
-            if let Err(e) = decrypt_secret_key(encrypted_secret, &new_password) {
-                anyhow::bail!("Invalid password: {}", e);
-            }
+            decrypt_secret_key(encrypted_secret, &new_password)
+                .context("Invalid password")?;
 
             // Store the password and key store hash
             *password_guard = Some((new_password.clone(), key_store_hash));
@@ -298,7 +300,7 @@ fn sign_payload(payload: &[u8], key_name: &str) -> Result<Vec<u8>> {
     }; // password_guard is dropped here
 
     // Only show the progress bar after we have the password
-    let pb = create_progress_bar("✍️  Signing payload...");
+    let pb = create_progress_bar("✍️  Signing payload...")?;
 
     let secret_key_bytes = decrypt_secret_key(encrypted_secret, &password)?;
     let secret_key_array: [u8; 32] = secret_key_bytes.clone()
@@ -337,14 +339,8 @@ fn export_key(name: &str) -> Result<()> {
     let password = prompt_password("Enter password to decrypt the secret key: ")
         .map_err(|e| anyhow::anyhow!("Failed to read password: {}", e))?;
 
-    // Decrypt the secret key with better error handling
-    let secret_key_bytes = match decrypt_secret_key(encrypted_secret, &password) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            println!("\n❌ Error: Invalid password. Please try again with the correct password.");
-            return Ok(());
-        }
-    };
+    let secret_key_bytes = decrypt_secret_key(encrypted_secret, &password)
+        .context("Invalid password. Please try again with the correct password.")?;
 
     // Generate mnemonic from secret key
     let mnemonic = bip39::Mnemonic::from_entropy(&secret_key_bytes)
@@ -440,7 +436,7 @@ async fn main() -> Result<()> {
             proving_system,
         } => {
             // Create progress bars
-            let reading_pb = create_progress_bar("📂 Reading files...");
+            let reading_pb = create_progress_bar("📂 Reading files...")?;
 
             // Read the files as binary data
             let proof_content = fs::read(&proof_file)
@@ -473,12 +469,14 @@ async fn main() -> Result<()> {
             });
 
             // Sign the canonical string
-            let canonical_string = request_body["canonical_string"].as_str().unwrap();
+            let canonical_string = request_body["canonical_string"]
+                .as_str()
+                .context("Failed to extract canonical string from request body")?;
             let signature = sign_payload(canonical_string.as_bytes(), &key_name)?;
             let public_key = get_public_key(&key_name)?;
 
             // Send the request
-            let sending_pb = create_progress_bar("🚀 Sending to server...");
+            let sending_pb = create_progress_bar("🚀 Sending to server...")?;
             let response = client
                 .post(format!("{}/api/proof", args.endpoint))
                 .header("Content-Type", "application/json")
@@ -492,14 +490,19 @@ async fn main() -> Result<()> {
             sending_pb.finish_with_message("🚀 Request sent successfully");
 
             // Check if the request was successful
-            if response.status().is_success() {
+            let status = response.status();
+            if status.is_success() {
                 println!("\n✅ Successfully sent files to {}", args.endpoint);
                 let response_text = response.text().await?;
                 println!("Server response: {}", response_text);
             } else {
-                println!("\n❌ Error: Server returned status {}", response.status());
-                let error_text = response.text().await?;
-                println!("Error details: {}", error_text);
+                let error_text = response.text().await
+                    .unwrap_or_else(|_| "<failed to read response body>".to_string());
+                anyhow::bail!(
+                    "Server returned status {}: {}",
+                    status,
+                    error_text
+                );
             }
         }
     }

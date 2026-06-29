@@ -47,15 +47,24 @@ install_cli() {
     trap 'rm -rf "$TEMP_DIR"' EXIT
     
     # Clone the repository
-    git clone --depth 1 https://github.com/$REPO.git "$TEMP_DIR"
+    if ! git clone --depth 1 https://github.com/$REPO.git "$TEMP_DIR"; then
+        print_message "❌ Failed to clone repository. Check your network connection." "$RED"
+        exit 1
+    fi
     
     # Build the CLI
     cd "$TEMP_DIR/soundness-cli"
-    cargo build --release
+    if ! cargo build --release; then
+        print_message "❌ Failed to build the CLI." "$RED"
+        exit 1
+    fi
     
     # Copy the binary to the bin directory
     mkdir -p "$SOUNDNESS_BIN_DIR"
-    cp target/release/$CLI_BINARY "$CLI_BINARY_PATH"
+    if ! cp target/release/$CLI_BINARY "$CLI_BINARY_PATH"; then
+        print_message "❌ Failed to copy binary to $CLI_BINARY_PATH" "$RED"
+        exit 1
+    fi
     
     print_message "✅ Installation complete!" "$GREEN"
 }
@@ -69,7 +78,10 @@ update_cli() {
     trap 'rm -rf "$TEMP_DIR"' EXIT
     
     # Clone the repository
-    git clone --depth 1 https://github.com/$REPO.git "$TEMP_DIR"
+    if ! git clone --depth 1 https://github.com/$REPO.git "$TEMP_DIR"; then
+        print_message "❌ Failed to clone repository. Check your network connection." "$RED"
+        exit 1
+    fi
     
     # Get the latest version
     LATEST_VERSION=$(cd "$TEMP_DIR" && git describe --tags --abbrev=0 2>/dev/null || echo "v$VERSION")
@@ -83,11 +95,17 @@ update_cli() {
     
     # Build the CLI
     cd "$TEMP_DIR/soundness-cli"
-    cargo build --release
+    if ! cargo build --release; then
+        print_message "❌ Failed to build the CLI." "$RED"
+        exit 1
+    fi
     
     # Copy the binary to the bin directory
     mkdir -p "$SOUNDNESS_BIN_DIR"
-    cp target/release/$CLI_BINARY "$CLI_BINARY_PATH"
+    if ! cp target/release/$CLI_BINARY "$CLI_BINARY_PATH"; then
+        print_message "❌ Failed to copy binary to $CLI_BINARY_PATH" "$RED"
+        exit 1
+    fi
     
     print_message "✅ Update complete!" "$GREEN"
 }
