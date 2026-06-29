@@ -11,26 +11,26 @@ BIN_URL="https://raw.githubusercontent.com/soundnesslabs/soundness-layer/main/so
 BIN_PATH="$SOUNDNESS_BIN_DIR/soundnessup"
 
 # Create the .soundness bin directory and soundnessup binary if it doesn't exist.
-mkdir -p $SOUNDNESS_BIN_DIR
-curl -# -L $BIN_URL -o $BIN_PATH
-chmod +x $BIN_PATH
+mkdir -p "$SOUNDNESS_BIN_DIR"
+curl -# -L "$BIN_URL" -o "$BIN_PATH"
+chmod +x "$BIN_PATH"
 
 # Store the correct profile file (i.e. .profile for bash or .zshenv for ZSH).
-case $SHELL in
+case "$SHELL" in
   */zsh)
     PROFILE=${ZDOTDIR-"$HOME"}/.zshenv
     PREF_SHELL=zsh
     ;;
   */bash)
-    PROFILE=$HOME/.bashrc
+    PROFILE="$HOME/.bashrc"
     PREF_SHELL=bash
     ;;
   */fish)
-    PROFILE=$HOME/.config/fish/config.fish
+    PROFILE="$HOME/.config/fish/config.fish"
     PREF_SHELL=fish
     ;;
   */ash)
-    PROFILE=$HOME/.profile
+    PROFILE="$HOME/.profile"
     PREF_SHELL=ash
     ;;
   *)
@@ -41,7 +41,7 @@ esac
 # Only add soundnessup if it isn't already in PATH.
 if [[ ":$PATH:" != *":${SOUNDNESS_BIN_DIR}:"* ]]; then
   # Add the soundnessup directory to the path and ensure the old PATH variables remain.
-  echo >> $PROFILE && echo "export PATH=\"\$PATH:$SOUNDNESS_BIN_DIR\"" >> $PROFILE
+  echo >> "$PROFILE" && echo "export PATH=\"\$PATH:$SOUNDNESS_BIN_DIR\"" >> "$PROFILE"
 fi
 
 echo && echo "✅ Installation complete!"

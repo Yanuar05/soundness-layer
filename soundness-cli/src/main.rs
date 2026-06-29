@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -177,7 +179,9 @@ fn load_key_store() -> Result<KeyStore> {
 fn save_key_store(key_store: &KeyStore) -> Result<()> {
     let key_store_path = PathBuf::from("key_store.json");
     let contents = serde_json::to_string_pretty(key_store)?;
-    fs::write(key_store_path, contents)?;
+    fs::write(&key_store_path, &contents)?;
+    #[cfg(unix)]
+    fs::set_permissions(&key_store_path, fs::Permissions::from_mode(0o600))?;
     Ok(())
 }
 
@@ -208,6 +212,11 @@ fn generate_key_pair(name: &str) -> Result<()> {
     // Get password for secret key encryption
     let password = prompt_password("\nEnter password for secret key: ")
         .map_err(|e| anyhow::anyhow!("Failed to read password: {}", e))?;
+
+    if password.len() < 8 {
+        anyhow::bail!("Password must be at least 8 characters long");
+    }
+
     let confirm_password = prompt_password("Confirm password: ")
         .map_err(|e| anyhow::anyhow!("Failed to read password: {}", e))?;
 
@@ -389,6 +398,11 @@ fn import_key(name: &str) -> Result<()> {
     // Get password for secret key encryption
     let password = prompt_password("\nEnter password to encrypt the secret key: ")
         .map_err(|e| anyhow::anyhow!("Failed to read password: {}", e))?;
+
+    if password.len() < 8 {
+        anyhow::bail!("Password must be at least 8 characters long");
+    }
+
     let confirm_password = prompt_password("Confirm password: ")
         .map_err(|e| anyhow::anyhow!("Failed to read password: {}", e))?;
 
@@ -476,6 +490,16 @@ async fn main() -> Result<()> {
             let canonical_string = request_body["canonical_string"].as_str().unwrap();
             let signature = sign_payload(canonical_string.as_bytes(), &key_name)?;
             let public_key = get_public_key(&key_name)?;
+
+            // Warn if sending sensitive data over plaintext HTTP to a non-localhost endpoint
+            if args.endpoint.starts_with("http://")
+                && !args.endpoint.starts_with("http://localhost")
+                && !args.endpoint.starts_with("http://127.0.0.1")
+                && !args.endpoint.starts_with("http://[::1]")
+            {
+                eprintln!("⚠️  WARNING: Sending proof data over unencrypted HTTP to a remote server.");
+                eprintln!("   Consider using HTTPS (e.g. --endpoint https://...) to protect your data in transit.");
+            }
 
             // Send the request
             let sending_pb = create_progress_bar("🚀 Sending to server...");
