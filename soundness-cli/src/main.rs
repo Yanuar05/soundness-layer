@@ -17,9 +17,9 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::Mutex;
 use std::time::Duration;
-use std::str::FromStr;
 
 const SALT_LENGTH: usize = 32;
 const NONCE_LENGTH: usize = 12;
@@ -161,10 +161,9 @@ fn create_progress_bar(message: &str) -> ProgressBar {
     pb
 }
 
-fn load_key_store() -> Result<KeyStore> {
-    let key_store_path = PathBuf::from("key_store.json");
-    if key_store_path.exists() {
-        let contents = fs::read_to_string(&key_store_path)?;
+fn load_key_store_from(path: &std::path::Path) -> Result<KeyStore> {
+    if path.exists() {
+        let contents = fs::read_to_string(path)?;
         let key_store: KeyStore = serde_json::from_str(&contents)?;
         Ok(key_store)
     } else {
@@ -174,11 +173,18 @@ fn load_key_store() -> Result<KeyStore> {
     }
 }
 
-fn save_key_store(key_store: &KeyStore) -> Result<()> {
-    let key_store_path = PathBuf::from("key_store.json");
+fn load_key_store() -> Result<KeyStore> {
+    load_key_store_from(&PathBuf::from("key_store.json"))
+}
+
+fn save_key_store_to(key_store: &KeyStore, path: &std::path::Path) -> Result<()> {
     let contents = serde_json::to_string_pretty(key_store)?;
-    fs::write(key_store_path, contents)?;
+    fs::write(path, contents)?;
     Ok(())
+}
+
+fn save_key_store(key_store: &KeyStore) -> Result<()> {
+    save_key_store_to(key_store, &PathBuf::from("key_store.json"))
 }
 
 fn generate_key_pair(name: &str) -> Result<()> {
@@ -301,7 +307,8 @@ fn sign_payload(payload: &[u8], key_name: &str) -> Result<Vec<u8>> {
     let pb = create_progress_bar("✍️  Signing payload...");
 
     let secret_key_bytes = decrypt_secret_key(encrypted_secret, &password)?;
-    let secret_key_array: [u8; 32] = secret_key_bytes.clone()
+    let secret_key_array: [u8; 32] = secret_key_bytes
+        .clone()
         .try_into()
         .map_err(|_| anyhow::anyhow!("Invalid secret key length"))?;
 
@@ -376,7 +383,8 @@ fn import_key(name: &str) -> Result<()> {
 
     // Convert mnemonic to secret key
     let secret_key_bytes = mnemonic.to_entropy();
-    let secret_key_array: [u8; 32] = secret_key_bytes.clone()
+    let secret_key_array: [u8; 32] = secret_key_bytes
+        .clone()
         .try_into()
         .map_err(|_| anyhow::anyhow!("Invalid secret key length"))?;
 
@@ -505,4 +513,563 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+    use tempfile::tempdir;
+
+    // --- derive_key tests ---
+
+    #[test]
+    fn test_derive_key_deterministic() {
+        let password = "test-password";
+        let salt = [0u8; SALT_LENGTH];
+        let key1 = derive_key(password, &salt);
+        let key2 = derive_key(password, &salt);
+        assert_eq!(key1, key2, "same password+salt must produce the same key");
+    }
+
+    #[test]
+    fn test_derive_key_different_passwords() {
+        let salt = [1u8; SALT_LENGTH];
+        let key_a = derive_key("password-a", &salt);
+        let key_b = derive_key("password-b", &salt);
+        assert_ne!(
+            key_a, key_b,
+            "different passwords must produce different keys"
+        );
+    }
+
+    #[test]
+    fn test_derive_key_different_salts() {
+        let password = "same-password";
+        let key_a = derive_key(password, &[0u8; SALT_LENGTH]);
+        let key_b = derive_key(password, &[1u8; SALT_LENGTH]);
+        assert_ne!(key_a, key_b, "different salts must produce different keys");
+    }
+
+    #[test]
+    fn test_derive_key_length() {
+        let key = derive_key("pw", &[0u8; SALT_LENGTH]);
+        assert_eq!(key.len(), KEY_LENGTH);
+    }
+
+    // --- encrypt / decrypt round-trip tests ---
+
+    #[test]
+    fn test_encrypt_decrypt_roundtrip() {
+        let secret = [42u8; 32];
+        let password = "strong-password";
+        let encrypted = encrypt_secret_key(&secret, password).unwrap();
+        let decrypted = decrypt_secret_key(&encrypted, password).unwrap();
+        assert_eq!(decrypted, secret.to_vec());
+    }
+
+    #[test]
+    fn test_encrypt_decrypt_different_payloads() {
+        let password = "pw";
+        for val in [0u8, 1, 127, 255] {
+            let secret = [val; 32];
+            let encrypted = encrypt_secret_key(&secret, password).unwrap();
+            let decrypted = decrypt_secret_key(&encrypted, password).unwrap();
+            assert_eq!(decrypted, secret.to_vec());
+        }
+    }
+
+    #[test]
+    fn test_decrypt_wrong_password_fails() {
+        let secret = [7u8; 32];
+        let encrypted = encrypt_secret_key(&secret, "correct").unwrap();
+        let result = decrypt_secret_key(&encrypted, "wrong");
+        assert!(result.is_err(), "decryption with wrong password must fail");
+    }
+
+    #[test]
+    fn test_encrypt_produces_expected_fields() {
+        let encrypted = encrypt_secret_key(&[0u8; 32], "pw").unwrap();
+        assert_eq!(encrypted.salt.len(), SALT_LENGTH);
+        assert_eq!(encrypted.nonce.len(), NONCE_LENGTH);
+        assert!(!encrypted.encrypted_data.is_empty());
+    }
+
+    #[test]
+    fn test_encrypt_uses_random_salt_and_nonce() {
+        let secret = [0u8; 32];
+        let e1 = encrypt_secret_key(&secret, "pw").unwrap();
+        let e2 = encrypt_secret_key(&secret, "pw").unwrap();
+        assert!(
+            e1.salt != e2.salt || e1.nonce != e2.nonce,
+            "two encryptions should produce different salt/nonce"
+        );
+    }
+
+    // --- calculate_key_store_hash tests ---
+
+    #[test]
+    fn test_calculate_key_store_hash_deterministic() {
+        let ks = KeyStore {
+            keys: HashMap::new(),
+        };
+        let h1 = calculate_key_store_hash(&ks);
+        let h2 = calculate_key_store_hash(&ks);
+        assert_eq!(h1, h2);
+    }
+
+    #[test]
+    fn test_calculate_key_store_hash_changes_with_content() {
+        let empty = KeyStore {
+            keys: HashMap::new(),
+        };
+        let mut non_empty = KeyStore {
+            keys: HashMap::new(),
+        };
+        non_empty.keys.insert(
+            "k".to_string(),
+            KeyPair {
+                public_key: vec![1, 2, 3],
+                public_key_string: "AQID".to_string(),
+                encrypted_secret_key: None,
+            },
+        );
+        assert_ne!(
+            calculate_key_store_hash(&empty),
+            calculate_key_store_hash(&non_empty),
+        );
+    }
+
+    #[test]
+    fn test_calculate_key_store_hash_is_hex() {
+        let ks = KeyStore {
+            keys: HashMap::new(),
+        };
+        let hash = calculate_key_store_hash(&ks);
+        assert_eq!(hash.len(), 64, "SHA-256 hex digest should be 64 chars");
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    // --- load / save key store tests ---
+
+    #[test]
+    fn test_load_key_store_missing_file_returns_empty() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("nonexistent.json");
+        let ks = load_key_store_from(&path).unwrap();
+        assert!(ks.keys.is_empty());
+    }
+
+    #[test]
+    fn test_save_and_load_roundtrip() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("keys.json");
+
+        let mut ks = KeyStore {
+            keys: HashMap::new(),
+        };
+        ks.keys.insert(
+            "alice".to_string(),
+            KeyPair {
+                public_key: vec![10, 20, 30],
+                public_key_string: "ChQe".to_string(),
+                encrypted_secret_key: None,
+            },
+        );
+
+        save_key_store_to(&ks, &path).unwrap();
+        let loaded = load_key_store_from(&path).unwrap();
+
+        assert_eq!(loaded.keys.len(), 1);
+        assert!(loaded.keys.contains_key("alice"));
+        let kp = loaded.keys.get("alice").unwrap();
+        assert_eq!(kp.public_key, vec![10, 20, 30]);
+        assert_eq!(kp.public_key_string, "ChQe");
+    }
+
+    #[test]
+    fn test_save_and_load_with_encrypted_key() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("keys.json");
+
+        let encrypted = encrypt_secret_key(&[5u8; 32], "pw").unwrap();
+        let mut ks = KeyStore {
+            keys: HashMap::new(),
+        };
+        ks.keys.insert(
+            "bob".to_string(),
+            KeyPair {
+                public_key: vec![1],
+                public_key_string: "AQ==".to_string(),
+                encrypted_secret_key: Some(encrypted),
+            },
+        );
+
+        save_key_store_to(&ks, &path).unwrap();
+        let loaded = load_key_store_from(&path).unwrap();
+        let bob = loaded.keys.get("bob").unwrap();
+        assert!(bob.encrypted_secret_key.is_some());
+
+        let decrypted =
+            decrypt_secret_key(bob.encrypted_secret_key.as_ref().unwrap(), "pw").unwrap();
+        assert_eq!(decrypted, vec![5u8; 32]);
+    }
+
+    #[test]
+    fn test_load_invalid_json_fails() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bad.json");
+        fs::write(&path, "not json").unwrap();
+        assert!(load_key_store_from(&path).is_err());
+    }
+
+    #[test]
+    fn test_save_creates_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("new.json");
+        assert!(!path.exists());
+        save_key_store_to(
+            &KeyStore {
+                keys: HashMap::new(),
+            },
+            &path,
+        )
+        .unwrap();
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn test_save_overwrites_existing() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("keys.json");
+
+        let mut ks1 = KeyStore {
+            keys: HashMap::new(),
+        };
+        ks1.keys.insert(
+            "first".to_string(),
+            KeyPair {
+                public_key: vec![1],
+                public_key_string: "AQ==".to_string(),
+                encrypted_secret_key: None,
+            },
+        );
+        save_key_store_to(&ks1, &path).unwrap();
+
+        let mut ks2 = KeyStore {
+            keys: HashMap::new(),
+        };
+        ks2.keys.insert(
+            "second".to_string(),
+            KeyPair {
+                public_key: vec![2],
+                public_key_string: "Ag==".to_string(),
+                encrypted_secret_key: None,
+            },
+        );
+        save_key_store_to(&ks2, &path).unwrap();
+
+        let loaded = load_key_store_from(&path).unwrap();
+        assert!(!loaded.keys.contains_key("first"));
+        assert!(loaded.keys.contains_key("second"));
+    }
+
+    // --- ProvingSystem tests ---
+
+    #[test]
+    fn test_proving_system_variants() {
+        use clap::ValueEnum;
+        let variants: Vec<_> = ProvingSystem::value_variants().to_vec();
+        assert_eq!(variants.len(), 4);
+        assert!(variants.contains(&ProvingSystem::Sp1));
+        assert!(variants.contains(&ProvingSystem::Circom));
+        assert!(variants.contains(&ProvingSystem::Risc0));
+        assert!(variants.contains(&ProvingSystem::Starknet));
+    }
+
+    #[test]
+    fn test_proving_system_debug_format() {
+        assert_eq!(format!("{:?}", ProvingSystem::Sp1).to_lowercase(), "sp1");
+        assert_eq!(
+            format!("{:?}", ProvingSystem::Circom).to_lowercase(),
+            "circom"
+        );
+        assert_eq!(
+            format!("{:?}", ProvingSystem::Risc0).to_lowercase(),
+            "risc0"
+        );
+        assert_eq!(
+            format!("{:?}", ProvingSystem::Starknet).to_lowercase(),
+            "starknet"
+        );
+    }
+
+    #[test]
+    fn test_proving_system_equality() {
+        assert_eq!(ProvingSystem::Sp1, ProvingSystem::Sp1);
+        assert_ne!(ProvingSystem::Sp1, ProvingSystem::Circom);
+    }
+
+    #[test]
+    fn test_proving_system_clone() {
+        let a = ProvingSystem::Risc0;
+        let b = a;
+        assert_eq!(a, b);
+    }
+
+    // --- KeyPair / KeyStore serialization tests ---
+
+    #[test]
+    fn test_keypair_serialization_without_encrypted_key() {
+        let kp = KeyPair {
+            public_key: vec![1, 2, 3],
+            public_key_string: "AQID".to_string(),
+            encrypted_secret_key: None,
+        };
+        let json = serde_json::to_string(&kp).unwrap();
+        assert!(
+            !json.contains("encrypted_secret_key"),
+            "None encrypted_secret_key should be skipped in serialization"
+        );
+
+        let deserialized: KeyPair = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.public_key, vec![1, 2, 3]);
+        assert_eq!(deserialized.public_key_string, "AQID");
+    }
+
+    #[test]
+    fn test_keypair_serialization_with_encrypted_key() {
+        let kp = KeyPair {
+            public_key: vec![4, 5],
+            public_key_string: "BAU=".to_string(),
+            encrypted_secret_key: Some(EncryptedSecretKey {
+                salt: vec![10; SALT_LENGTH],
+                nonce: vec![20; NONCE_LENGTH],
+                encrypted_data: vec![30, 31, 32],
+            }),
+        };
+        let json = serde_json::to_string(&kp).unwrap();
+        let deserialized: KeyPair = serde_json::from_str(&json).unwrap();
+        let enc = deserialized.encrypted_secret_key.unwrap();
+        assert_eq!(enc.salt.len(), SALT_LENGTH);
+        assert_eq!(enc.nonce.len(), NONCE_LENGTH);
+        assert_eq!(enc.encrypted_data, vec![30, 31, 32]);
+    }
+
+    #[test]
+    fn test_keystore_serialization_empty() {
+        let ks = KeyStore {
+            keys: HashMap::new(),
+        };
+        let json = serde_json::to_string(&ks).unwrap();
+        let deserialized: KeyStore = serde_json::from_str(&json).unwrap();
+        assert!(deserialized.keys.is_empty());
+    }
+
+    #[test]
+    fn test_keystore_serialization_multiple_keys() {
+        let mut ks = KeyStore {
+            keys: HashMap::new(),
+        };
+        for i in 0..3 {
+            ks.keys.insert(
+                format!("key_{}", i),
+                KeyPair {
+                    public_key: vec![i as u8],
+                    public_key_string: format!("pk_{}", i),
+                    encrypted_secret_key: None,
+                },
+            );
+        }
+        let json = serde_json::to_string(&ks).unwrap();
+        let deserialized: KeyStore = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.keys.len(), 3);
+    }
+
+    // --- Ed25519 key generation and signing tests ---
+
+    #[test]
+    fn test_ed25519_key_generation_produces_valid_keypair() {
+        let signing_key = SigningKey::generate(&mut OsRng);
+        let verifying_key = signing_key.verifying_key();
+        let public_bytes = verifying_key.to_bytes();
+        assert_eq!(public_bytes.len(), 32);
+    }
+
+    #[test]
+    fn test_ed25519_sign_and_verify() {
+        use ed25519_dalek::Verifier;
+        let signing_key = SigningKey::generate(&mut OsRng);
+        let verifying_key = signing_key.verifying_key();
+        let message = b"test payload";
+        let signature = signing_key.sign(message);
+        assert!(verifying_key.verify(message, &signature).is_ok());
+    }
+
+    #[test]
+    fn test_ed25519_sign_wrong_message_fails() {
+        use ed25519_dalek::Verifier;
+        let signing_key = SigningKey::generate(&mut OsRng);
+        let verifying_key = signing_key.verifying_key();
+        let signature = signing_key.sign(b"correct");
+        assert!(verifying_key.verify(b"wrong", &signature).is_err());
+    }
+
+    // --- Mnemonic / BIP39 round-trip tests ---
+
+    #[test]
+    fn test_mnemonic_roundtrip() {
+        let secret_bytes = [42u8; 32];
+        let mnemonic = bip39::Mnemonic::from_entropy(&secret_bytes).unwrap();
+        let recovered = mnemonic.to_entropy();
+        assert_eq!(recovered, secret_bytes.to_vec());
+    }
+
+    #[test]
+    fn test_mnemonic_from_str_roundtrip() {
+        let secret_bytes = [99u8; 32];
+        let mnemonic = bip39::Mnemonic::from_entropy(&secret_bytes).unwrap();
+        let phrase = mnemonic.to_string();
+        let parsed = bip39::Mnemonic::from_str(&phrase).unwrap();
+        assert_eq!(parsed.to_entropy(), secret_bytes.to_vec());
+    }
+
+    // --- Base64 encoding tests ---
+
+    #[test]
+    fn test_base64_public_key_encoding() {
+        let signing_key = SigningKey::generate(&mut OsRng);
+        let verifying_key = signing_key.verifying_key();
+        let public_bytes = verifying_key.to_bytes();
+        let encoded = BASE64.encode(public_bytes);
+        let decoded = BASE64.decode(&encoded).unwrap();
+        assert_eq!(decoded, public_bytes.to_vec());
+    }
+
+    // --- Full encrypt-store-load-decrypt integration test ---
+
+    #[test]
+    fn test_full_key_lifecycle() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("keys.json");
+        let password = "lifecycle-pw";
+
+        // Generate key pair
+        let signing_key = SigningKey::generate(&mut OsRng);
+        let verifying_key = signing_key.verifying_key();
+        let public_key_bytes = verifying_key.to_bytes();
+        let secret_key_bytes = signing_key.to_bytes();
+
+        // Encrypt secret key
+        let encrypted = encrypt_secret_key(&secret_key_bytes, password).unwrap();
+
+        // Store
+        let mut ks = KeyStore {
+            keys: HashMap::new(),
+        };
+        ks.keys.insert(
+            "lifecycle".to_string(),
+            KeyPair {
+                public_key: public_key_bytes.to_vec(),
+                public_key_string: BASE64.encode(public_key_bytes),
+                encrypted_secret_key: Some(encrypted),
+            },
+        );
+        save_key_store_to(&ks, &path).unwrap();
+
+        // Load and decrypt
+        let loaded = load_key_store_from(&path).unwrap();
+        let kp = loaded.keys.get("lifecycle").unwrap();
+        let decrypted =
+            decrypt_secret_key(kp.encrypted_secret_key.as_ref().unwrap(), password).unwrap();
+
+        assert_eq!(decrypted, secret_key_bytes.to_vec());
+
+        // Verify signing still works with recovered key
+        use ed25519_dalek::Verifier;
+        let recovered_key: [u8; 32] = decrypted.try_into().unwrap();
+        let recovered_signing = SigningKey::from_bytes(&recovered_key);
+        let message = b"verify lifecycle";
+        let sig = recovered_signing.sign(message);
+        assert!(verifying_key.verify(message, &sig).is_ok());
+    }
+
+    // --- Canonical string format test ---
+
+    #[test]
+    fn test_canonical_string_format() {
+        let proof = BASE64.encode(b"proof-data");
+        let elf = BASE64.encode(b"elf-data");
+        let canonical = format!(
+            "proof:{}\nelf:{}\nproof_filename:{}\nelf_filename:{}\nproving_system:{}",
+            proof, elf, "test.proof", "test.elf", "sp1"
+        );
+        assert!(canonical.starts_with("proof:"));
+        assert!(canonical.contains("\nelf:"));
+        assert!(canonical.contains("\nproof_filename:test.proof"));
+        assert!(canonical.contains("\nelf_filename:test.elf"));
+        assert!(canonical.ends_with("proving_system:sp1"));
+    }
+
+    // --- Edge case tests ---
+
+    #[test]
+    fn test_encrypt_empty_password() {
+        let secret = [0u8; 32];
+        let encrypted = encrypt_secret_key(&secret, "").unwrap();
+        let decrypted = decrypt_secret_key(&encrypted, "").unwrap();
+        assert_eq!(decrypted, secret.to_vec());
+    }
+
+    #[test]
+    fn test_encrypt_long_password() {
+        let secret = [0u8; 32];
+        let long_pw = "a".repeat(1000);
+        let encrypted = encrypt_secret_key(&secret, &long_pw).unwrap();
+        let decrypted = decrypt_secret_key(&encrypted, &long_pw).unwrap();
+        assert_eq!(decrypted, secret.to_vec());
+    }
+
+    #[test]
+    fn test_encrypt_unicode_password() {
+        let secret = [0u8; 32];
+        let encrypted = encrypt_secret_key(&secret, "p\u{00e4}ssw\u{00f6}rd").unwrap();
+        let decrypted = decrypt_secret_key(&encrypted, "p\u{00e4}ssw\u{00f6}rd").unwrap();
+        assert_eq!(decrypted, secret.to_vec());
+    }
+
+    #[test]
+    fn test_keystore_duplicate_key_names_overwrite() {
+        let mut ks = KeyStore {
+            keys: HashMap::new(),
+        };
+        ks.keys.insert(
+            "dup".to_string(),
+            KeyPair {
+                public_key: vec![1],
+                public_key_string: "v1".to_string(),
+                encrypted_secret_key: None,
+            },
+        );
+        ks.keys.insert(
+            "dup".to_string(),
+            KeyPair {
+                public_key: vec![2],
+                public_key_string: "v2".to_string(),
+                encrypted_secret_key: None,
+            },
+        );
+        assert_eq!(ks.keys.len(), 1);
+        assert_eq!(ks.keys.get("dup").unwrap().public_key_string, "v2");
+    }
+
+    #[test]
+    fn test_encrypted_secret_key_tampered_data_fails_decrypt() {
+        let secret = [0u8; 32];
+        let mut encrypted = encrypt_secret_key(&secret, "pw").unwrap();
+        if let Some(byte) = encrypted.encrypted_data.first_mut() {
+            *byte ^= 0xff;
+        }
+        assert!(decrypt_secret_key(&encrypted, "pw").is_err());
+    }
 }
