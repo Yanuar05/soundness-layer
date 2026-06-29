@@ -38,57 +38,42 @@ check_cargo() {
     fi
 }
 
+# Clone repo to a temp dir, build the CLI, and copy the binary into place.
+# Sets TEMP_DIR so callers can inspect the clone (e.g. for version checks).
+clone_and_build() {
+    TEMP_DIR=$(mktemp -d)
+    trap 'rm -rf "$TEMP_DIR"' EXIT
+
+    git clone --depth 1 https://github.com/$REPO.git "$TEMP_DIR"
+
+    cd "$TEMP_DIR/soundness-cli"
+    cargo build --release
+
+    mkdir -p "$SOUNDNESS_BIN_DIR"
+    cp target/release/$CLI_BINARY "$CLI_BINARY_PATH"
+}
+
 # Function to install the CLI
 install_cli() {
     print_message "🚀 Installing $CLI_BINARY..." "$GREEN"
-    
-    # Create temporary directory for building
-    TEMP_DIR=$(mktemp -d)
-    trap 'rm -rf "$TEMP_DIR"' EXIT
-    
-    # Clone the repository
-    git clone --depth 1 https://github.com/$REPO.git "$TEMP_DIR"
-    
-    # Build the CLI
-    cd "$TEMP_DIR/soundness-cli"
-    cargo build --release
-    
-    # Copy the binary to the bin directory
-    mkdir -p "$SOUNDNESS_BIN_DIR"
-    cp target/release/$CLI_BINARY "$CLI_BINARY_PATH"
-    
+    clone_and_build
     print_message "✅ Installation complete!" "$GREEN"
 }
 
 # Function to update the CLI
 update_cli() {
     print_message "🔄 Checking for updates..." "$YELLOW"
-    
-    # Create temporary directory for building
-    TEMP_DIR=$(mktemp -d)
-    trap 'rm -rf "$TEMP_DIR"' EXIT
-    
-    # Clone the repository
-    git clone --depth 1 https://github.com/$REPO.git "$TEMP_DIR"
-    
-    # Get the latest version
+
+    clone_and_build
+
     LATEST_VERSION=$(cd "$TEMP_DIR" && git describe --tags --abbrev=0 2>/dev/null || echo "v$VERSION")
-    
+
     if [ "$LATEST_VERSION" = "v$VERSION" ]; then
         print_message "✅ You're already using the latest version ($VERSION)" "$GREEN"
         return
     fi
-    
-    print_message "📦 Updating to $LATEST_VERSION..." "$YELLOW"
-    
-    # Build the CLI
-    cd "$TEMP_DIR/soundness-cli"
-    cargo build --release
-    
-    # Copy the binary to the bin directory
-    mkdir -p "$SOUNDNESS_BIN_DIR"
-    cp target/release/$CLI_BINARY "$CLI_BINARY_PATH"
-    
+
+    print_message "📦 Updated to $LATEST_VERSION" "$YELLOW"
     print_message "✅ Update complete!" "$GREEN"
 }
 

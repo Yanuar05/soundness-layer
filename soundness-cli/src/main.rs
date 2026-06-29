@@ -4,7 +4,6 @@ use aes_gcm::{
 };
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use bip39;
 use clap::{Parser, Subcommand};
 use ed25519_dalek::{Signer, SigningKey};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -181,6 +180,75 @@ fn save_key_store(key_store: &KeyStore) -> Result<()> {
     Ok(())
 }
 
+fn find_key_pair<'a>(key_store: &'a KeyStore, name: &str) -> Result<&'a KeyPair> {
+    key_store
+        .keys
+        .get(name)
+        .ok_or_else(|| anyhow::anyhow!("Key pair '{}' not found", name))
+}
+
+fn require_encrypted_secret<'a>(key_pair: &'a KeyPair, name: &str) -> Result<&'a EncryptedSecretKey> {
+    key_pair
+        .encrypted_secret_key
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("Secret key not found for '{}'", name))
+}
+
+fn prompt_password_confirmed(prompt_msg: &str) -> Result<String> {
+    let password = prompt_password(prompt_msg)
+        .map_err(|e| anyhow::anyhow!("Failed to read password: {}", e))?;
+    let confirm_password = prompt_password("Confirm password: ")
+        .map_err(|e| anyhow::anyhow!("Failed to read password: {}", e))?;
+    if password != confirm_password {
+        anyhow::bail!("Passwords do not match");
+    }
+    Ok(password)
+}
+
+fn signing_key_from_bytes(bytes: &[u8]) -> Result<SigningKey> {
+    let key_array: [u8; 32] = bytes
+        .to_vec()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Invalid secret key length"))?;
+    Ok(SigningKey::from_bytes(&key_array))
+}
+
+fn derive_public_key_info(signing_key: &SigningKey) -> (Vec<u8>, String) {
+    let public_key_bytes = signing_key.verifying_key().to_bytes();
+    let public_key_string = BASE64.encode(public_key_bytes);
+    (public_key_bytes.to_vec(), public_key_string)
+}
+
+fn mnemonic_from_secret_key(secret_key_bytes: &[u8]) -> Result<bip39::Mnemonic> {
+    bip39::Mnemonic::from_entropy(secret_key_bytes)
+        .map_err(|e| anyhow::anyhow!("Failed to generate mnemonic: {}", e))
+}
+
+fn save_new_key_pair(
+    key_store: &mut KeyStore,
+    name: &str,
+    public_key_bytes: Vec<u8>,
+    public_key_string: &str,
+    encrypted_secret: EncryptedSecretKey,
+) -> Result<()> {
+    key_store.keys.insert(
+        name.to_string(),
+        KeyPair {
+            public_key: public_key_bytes,
+            public_key_string: public_key_string.to_string(),
+            encrypted_secret_key: Some(encrypted_secret),
+        },
+    );
+    save_key_store(key_store)?;
+    Ok(())
+}
+
+fn extract_filename(path: &std::path::Path) -> &str {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown")
+}
+
 fn generate_key_pair(name: &str) -> Result<()> {
     let mut key_store = load_key_store()?;
 
@@ -188,47 +256,21 @@ fn generate_key_pair(name: &str) -> Result<()> {
         anyhow::bail!("Key pair with name '{}' already exists", name);
     }
 
-    // Generate a new key pair
     let mut rng = OsRng;
     let signing_key = SigningKey::generate(&mut rng);
-    let verifying_key = signing_key.verifying_key();
-    let public_key_bytes = verifying_key.to_bytes();
-    let public_key_string = BASE64.encode(&public_key_bytes);
+    let (public_key_bytes, public_key_string) = derive_public_key_info(&signing_key);
 
-    // Generate mnemonic from secret key
     let secret_key_bytes = signing_key.to_bytes();
-    let mnemonic = bip39::Mnemonic::from_entropy(&secret_key_bytes)
-        .map_err(|e| anyhow::anyhow!("Failed to generate mnemonic: {}", e))?;
-    let mnemonic_string = mnemonic.to_string();
+    let mnemonic = mnemonic_from_secret_key(&secret_key_bytes)?;
 
     println!("\n📝 IMPORTANT: Save this mnemonic phrase securely for your testnet participation!");
     println!("⚠️  WARNING: This is the only time you'll see this mnemonic! You'll need it to recover your secret key if the key store is lost!\n");
-    println!("{}", mnemonic_string);
+    println!("{}", mnemonic);
 
-    // Get password for secret key encryption
-    let password = prompt_password("\nEnter password for secret key: ")
-        .map_err(|e| anyhow::anyhow!("Failed to read password: {}", e))?;
-    let confirm_password = prompt_password("Confirm password: ")
-        .map_err(|e| anyhow::anyhow!("Failed to read password: {}", e))?;
-
-    if password != confirm_password {
-        anyhow::bail!("Passwords do not match");
-    }
-
-    // Encrypt the secret key
+    let password = prompt_password_confirmed("\nEnter password for secret key: ")?;
     let encrypted_secret = encrypt_secret_key(&secret_key_bytes, &password)?;
 
-    // Save the key pair
-    key_store.keys.insert(
-        name.to_string(),
-        KeyPair {
-            public_key: public_key_bytes.to_vec(),
-            public_key_string: public_key_string.clone(),
-            encrypted_secret_key: Some(encrypted_secret),
-        },
-    );
-
-    save_key_store(&key_store)?;
+    save_new_key_pair(&mut key_store, name, public_key_bytes, &public_key_string, encrypted_secret)?;
     println!("\n✅ Generated new key pair '{}'", name);
     println!("🔑 Public key: {}", public_key_string);
     Ok(())
@@ -259,15 +301,8 @@ fn sign_payload(payload: &[u8], key_name: &str) -> Result<Vec<u8>> {
     let key_store = load_key_store()?;
     let key_store_hash = calculate_key_store_hash(&key_store);
 
-    let key_pair = key_store
-        .keys
-        .get(key_name)
-        .ok_or_else(|| anyhow::anyhow!("Key pair '{}' not found", key_name))?;
-
-    let encrypted_secret = key_pair
-        .encrypted_secret_key
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("Secret key not found for '{}'", key_name))?;
+    let key_pair = find_key_pair(&key_store, key_name)?;
+    let encrypted_secret = require_encrypted_secret(key_pair, key_name)?;
 
     // Create a new scope for the password guard to ensure it's dropped properly
     let password = {
@@ -301,11 +336,7 @@ fn sign_payload(payload: &[u8], key_name: &str) -> Result<Vec<u8>> {
     let pb = create_progress_bar("✍️  Signing payload...");
 
     let secret_key_bytes = decrypt_secret_key(encrypted_secret, &password)?;
-    let secret_key_array: [u8; 32] = secret_key_bytes.clone()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("Invalid secret key length"))?;
-
-    let signing_key = SigningKey::from_bytes(&secret_key_array);
+    let signing_key = signing_key_from_bytes(&secret_key_bytes)?;
     let signature = signing_key.sign(payload);
     pb.finish_with_message("✍️  Payload signed successfully");
 
@@ -314,30 +345,18 @@ fn sign_payload(payload: &[u8], key_name: &str) -> Result<Vec<u8>> {
 
 fn get_public_key(key_name: &str) -> Result<Vec<u8>> {
     let key_store = load_key_store()?;
-    let key_pair = key_store
-        .keys
-        .get(key_name)
-        .ok_or_else(|| anyhow::anyhow!("Key pair '{}' not found", key_name))?;
+    let key_pair = find_key_pair(&key_store, key_name)?;
     Ok(key_pair.public_key.clone())
 }
 
 fn export_key(name: &str) -> Result<()> {
     let key_store = load_key_store()?;
-    let key_pair = key_store
-        .keys
-        .get(name)
-        .ok_or_else(|| anyhow::anyhow!("Key pair '{}' not found", name))?;
+    let key_pair = find_key_pair(&key_store, name)?;
+    let encrypted_secret = require_encrypted_secret(key_pair, name)?;
 
-    let encrypted_secret = key_pair
-        .encrypted_secret_key
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("Secret key not found for '{}'", name))?;
-
-    // Prompt for password
     let password = prompt_password("Enter password to decrypt the secret key: ")
         .map_err(|e| anyhow::anyhow!("Failed to read password: {}", e))?;
 
-    // Decrypt the secret key with better error handling
     let secret_key_bytes = match decrypt_secret_key(encrypted_secret, &password) {
         Ok(bytes) => bytes,
         Err(_) => {
@@ -346,13 +365,10 @@ fn export_key(name: &str) -> Result<()> {
         }
     };
 
-    // Generate mnemonic from secret key
-    let mnemonic = bip39::Mnemonic::from_entropy(&secret_key_bytes)
-        .map_err(|e| anyhow::anyhow!("Failed to generate mnemonic: {}", e))?;
-    let mnemonic_string = mnemonic.to_string();
+    let mnemonic = mnemonic_from_secret_key(&secret_key_bytes)?;
 
     println!("\n🔑 Mnemonic for key pair '{}':\n", name);
-    println!("{}", mnemonic_string);
+    println!("{}", mnemonic);
     println!("\n⚠️  WARNING: Keep this mnemonic secure and never share it with anyone!");
     Ok(())
 }
@@ -364,52 +380,22 @@ fn import_key(name: &str) -> Result<()> {
         anyhow::bail!("Key pair with name '{}' already exists", name);
     }
 
-    // Prompt for mnemonic
     println!("\nEnter your mnemonic phrase (12 or 24 words):");
     let mut mnemonic_input = String::new();
     std::io::stdin().read_line(&mut mnemonic_input)?;
     let mnemonic_input = mnemonic_input.trim();
 
-    // Parse mnemonic
     let mnemonic = bip39::Mnemonic::from_str(mnemonic_input)
         .map_err(|e| anyhow::anyhow!("Invalid mnemonic phrase: {}", e))?;
 
-    // Convert mnemonic to secret key
     let secret_key_bytes = mnemonic.to_entropy();
-    let secret_key_array: [u8; 32] = secret_key_bytes.clone()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("Invalid secret key length"))?;
+    let signing_key = signing_key_from_bytes(&secret_key_bytes)?;
+    let (public_key_bytes, public_key_string) = derive_public_key_info(&signing_key);
 
-    // Create signing key and get public key
-    let signing_key = SigningKey::from_bytes(&secret_key_array);
-    let verifying_key = signing_key.verifying_key();
-    let public_key_bytes = verifying_key.to_bytes();
-    let public_key_string = BASE64.encode(&public_key_bytes);
-
-    // Get password for secret key encryption
-    let password = prompt_password("\nEnter password to encrypt the secret key: ")
-        .map_err(|e| anyhow::anyhow!("Failed to read password: {}", e))?;
-    let confirm_password = prompt_password("Confirm password: ")
-        .map_err(|e| anyhow::anyhow!("Failed to read password: {}", e))?;
-
-    if password != confirm_password {
-        anyhow::bail!("Passwords do not match");
-    }
-
-    // Encrypt the secret key
+    let password = prompt_password_confirmed("\nEnter password to encrypt the secret key: ")?;
     let encrypted_secret = encrypt_secret_key(&secret_key_bytes, &password)?;
 
-    // Save the key pair
-    key_store.keys.insert(
-        name.to_string(),
-        KeyPair {
-            public_key: public_key_bytes.to_vec(),
-            public_key_string: public_key_string.clone(),
-            encrypted_secret_key: Some(encrypted_secret),
-        },
-    );
-
-    save_key_store(&key_store)?;
+    save_new_key_pair(&mut key_store, name, public_key_bytes, &public_key_string, encrypted_secret)?;
     println!("\n✅ Successfully imported key pair '{}'", name);
     println!("🔑 Public key: {}", public_key_string);
     Ok(())
@@ -455,19 +441,15 @@ async fn main() -> Result<()> {
             let request_body = serde_json::json!({
                 "proof": BASE64.encode(&proof_content),
                 "elf": BASE64.encode(&elf_content),
-                "proof_filename": proof_file.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("unknown"),
-                "elf_filename": elf_file.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("unknown"),
+                "proof_filename": extract_filename(&proof_file),
+                "elf_filename": extract_filename(&elf_file),
                 "proving_system": format!("{:?}", proving_system).to_lowercase(),
                 "canonical_string": format!(
                     "proof:{}\nelf:{}\nproof_filename:{}\nelf_filename:{}\nproving_system:{}",
                     BASE64.encode(&proof_content),
                     BASE64.encode(&elf_content),
-                    proof_file.file_name().and_then(|n| n.to_str()).unwrap_or("unknown"),
-                    elf_file.file_name().and_then(|n| n.to_str()).unwrap_or("unknown"),
+                    extract_filename(&proof_file),
+                    extract_filename(&elf_file),
                     format!("{:?}", proving_system).to_lowercase()
                 )
             });
